@@ -1,0 +1,7 @@
+*/.DS_Store
+.DS_Store
+.server-deploy.tgz
+logs
+logs/*.*
+*.log
+*.log.*

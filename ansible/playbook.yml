@@ -1,0 +1,95 @@
+---
+# Deploy Node app directly (no nginx). Target is typically the Terraform-provisioned Docker host.
+- name: Deploy Node server on web hosts
+  hosts: web
+  become: false
+  gather_facts: false
+
+  vars:
+    app_port: 3000
+    app_deploy_path: /opt/server
+    project_root: "{{ playbook_dir | dirname }}"
+    server_bundle: "{{ project_root }}/.server-deploy.tgz"
+
+  tasks:
+  # TODO: wait for python3 installed on the target container
+    - name: Check if python3 is installed
+      raw: timeout 300 bash -c 'until [ -f /usr/bin/python3 ]; do sleep 5; done'
+
+    - name: Install prerequisites for NodeSource (apt-get; avoids python3-apt dependency)
+      ansible.builtin.shell: |
+        apt-get update
+        DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl gnupg
+      changed_when: true
+
+    - name: Check for Node.js binary
+      ansible.builtin.stat:
+        path: /usr/bin/node
+      register: node_binary
+
+    - name: Add NodeSource repository and install Node.js 22.x
+      ansible.builtin.shell: |
+        install -d /etc/apt/keyrings
+        curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg
+        echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" > /etc/apt/sources.list.d/nodesource.list
+        apt-get update
+        apt-get install -y nodejs
+      when: not node_binary.stat.exists
+      changed_when: true
+   
+    - name: Create application tarball excluding node_modules
+      ansible.builtin.command:
+        argv:
+          - tar
+          - -czf
+          - "{{ server_bundle }}"
+          - --exclude=node_modules
+          - -C
+          - "{{ project_root }}"
+          - server
+      delegate_to: localhost
+      run_once: true
+      changed_when: true
+
+    - name: Copy application bundle to target
+      ansible.builtin.copy:
+        src: "{{ server_bundle }}"
+        dest: /tmp/server-deploy.tgz
+        mode: "0644"
+
+    # TODO: Extract application under /opt
+    - name: Extract application
+      ansible.builtin.unarchive:
+        src: /tmp/server-deploy.tgz
+        dest: /opt
+        remote_src: yes
+    
+    # TODO: Write applicatoin .env (PORT and HOST for Docker port mapping)
+    - name: Write application .env file
+      ansible.builtin.copy:
+        dest: "{{ app_deploy_path }}/.env"
+        mode: "0644"
+        content: |
+          PORT={{ app_port }}
+          HOST=0.0.0.0
+
+    - name: Install npm dependencies
+      ansible.builtin.command:
+        argv:
+          - npm
+          - ci
+          - --omit=dev
+        chdir: "{{ app_deploy_path }}"
+      changed_when: true
+
+    - name: Stop any existing Node server process
+      ansible.builtin.shell: pkill -f "[n]ode.*server\\.js" || true
+      failed_when: false
+      changed_when: false
+
+    - name: Start Node server with npm
+      ansible.builtin.shell: |
+        cd "{{ app_deploy_path }}"
+        nohup npm run start >> /var/log/node-server.log 2>&1 &
+        sleep 1
+      changed_when: true
